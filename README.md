@@ -22,6 +22,12 @@ the completions are annotated with their contents, to help find the right one. T
 by customizing `company-reftex-annotate-labels`. The maximal annotation length can be modified with
 `company-reftex-max-annotation-length`.
 
+By default (`company-reftex-labels-rescan` set to `nil`), RefTeX scans the document once on first
+use and reuses the cached scan information on subsequent completions (matching `reftex-reference`).
+Use `reftex-parse-one` or `reftex-parse-all` (or call them from `after-save-hook`) to pick up
+manually inserted `\label{}` commands, or customize `company-reftex-labels-rescan` to `'one`,
+`'all`, or a custom rescan function.
+
 ![Screenshot](labels.png "Completion of labels")
 
 ## `company-reftex-citations`

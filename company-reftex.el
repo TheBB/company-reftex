@@ -83,6 +83,27 @@ When nil, search back to `point-min' (unbounded)."
                  (const :tag "Unbounded" nil))
   :group 'company-reftex)
 
+(defcustom company-reftex-labels-rescan nil
+  "How to rescan RefTeX label information before completing labels.
+When nil (default), call `reftex-access-scan-info' without forcing a
+rescan, matching RefTeX's own `reftex-reference': the document is
+scanned once when scan info is not yet available and cached thereafter
+(use `reftex-parse-one' or `reftex-parse-all' to refresh manually, or
+from `after-save-hook').
+
+Other supported values:
+- `one': call `reftex-parse-one' before every lookup (note that RefTeX
+  still rescans the entire document when editing the master/single file).
+- `all': call `reftex-parse-all' before every lookup (legacy behavior;
+  can be slow on large or multi-file documents, especially when combined
+  with `no-cache' backends like `company-yasnippet').
+- A function of zero arguments for custom rescanning."
+  :type '(choice (const :tag "Scan once via RefTeX (fast, default)" nil)
+                 (const :tag "Rescan current file (reftex-parse-one)" one)
+                 (const :tag "Rescan entire document (reftex-parse-all)" all)
+                 (function :tag "Custom rescan function"))
+  :group 'company-reftex)
+
 (defcustom company-reftex-labels-regexp
   (rx "\\"
       ;; List taken from `reftex-ref-style-alist'
@@ -244,12 +265,26 @@ For more information on COMMAND and ARG see `company-backends'."
 
 (defun company-reftex-label-candidates (prefix)
   "Find all label candidates matching PREFIX."
-  (reftex-access-scan-info)
-  (reftex-parse-all)
-  (cl-loop for entry in (symbol-value reftex-docstruct-symbol)
-           if (and (stringp (car entry)) (string-prefix-p prefix (car entry)))
-           collect
-           (company-reftex-annotate (car entry) (cl-caddr entry))))
+  (when (buffer-file-name)
+    (cond
+     ((eq company-reftex-labels-rescan 'one)
+      (reftex-parse-one))
+     ((eq company-reftex-labels-rescan 'all)
+      (reftex-parse-all))
+     ((functionp company-reftex-labels-rescan)
+      (funcall company-reftex-labels-rescan)
+      (unless (and reftex-docstruct-symbol
+                   (boundp reftex-docstruct-symbol)
+                   (symbol-value reftex-docstruct-symbol))
+        (unless (and reftex-docstruct-symbol (boundp reftex-docstruct-symbol))
+          (setq reftex-docstruct-symbol nil))
+        (reftex-access-scan-info)))
+     (t
+      (reftex-access-scan-info)))
+    (cl-loop for entry in (symbol-value reftex-docstruct-symbol)
+             if (and (stringp (car entry)) (string-prefix-p prefix (car entry)))
+             collect
+             (company-reftex-annotate (car entry) (cl-caddr entry)))))
 
 ;;;###autoload
 (defun company-reftex-labels (command &optional arg &rest _)
