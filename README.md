@@ -43,6 +43,11 @@ Note that RefTeX searches for bibliography entries in names, titles, journals an
 places. This backend leverages this feature. In effect, the matching becomes very, very fuzzy
 indeed.
 
+Extracted citation candidates are cached by default (`company-reftex-cache-citations`, invalidated
+automatically when bibliography files or formatting settings change). Set
+`company-reftex-cache-citations` to `nil` to disable caching, or call
+`company-reftex-clear-citation-cache` to clear the cache manually.
+
 ![Screenshot](citations.png "Completion of labels")
 
 ## Tips

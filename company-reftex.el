@@ -104,6 +104,17 @@ Other supported values:
                  (function :tag "Custom rescan function"))
   :group 'company-reftex)
 
+(defcustom company-reftex-cache-citations t
+  "Whether to cache extracted citation candidates between lookups.
+When non-nil, citation entries extracted from BibTeX files or
+`thebibliography' environments are cached and invalidated
+automatically whenever any source file changes on disk (resolved
+target modification time or size) or in a live buffer (buffer
+identity, modification tick, restriction, or `case-fold-search'),
+or when annotation or sorting settings change."
+  :type 'boolean
+  :group 'company-reftex)
+
 (defcustom company-reftex-labels-regexp
   (rx "\\"
       ;; List taken from `reftex-ref-style-alist'
@@ -214,36 +225,267 @@ Obeys the setting of `company-reftex-max-annotation-length'."
 
 ;; Citations
 
+(defvar company-reftex--citation-cache (make-hash-table :test #'equal)
+  "Cache of extracted citation entries keyed by bibliography source.
+Each value is a list (SEQ SIGNATURE ENTRIES), where ENTRIES is a
+list of vectors [ANNOTATED-KEY RAW-ENTRY DOWNCASED-ASCII BODY-START CASE-FOLD].")
+
+(defvar company-reftex--citation-cache-max-entries 16
+  "Maximum number of bibliography sources retained in the citation cache.")
+
+(defvar company-reftex--citation-cache-seq 0
+  "Monotonic access counter used for LRU eviction in the citation cache.")
+
+(defun company-reftex-clear-citation-cache ()
+  "Clear the cached citation candidates."
+  (interactive)
+  (clrhash company-reftex--citation-cache))
+
+(defun company-reftex--disk-metadata (file)
+  "Return resolved disk metadata (TRUENAME MTIME SIZE) for FILE, or nil."
+  (unless (bufferp file)
+    (let* ((true (file-truename (expand-file-name file)))
+           (attrs (file-attributes true)))
+      (list true
+            (and attrs (nth 5 attrs))
+            (and attrs (nth 7 attrs))))))
+
+(defun company-reftex--file-signature (file)
+  "Return a cache invalidation token for FILE (file name or buffer)."
+  (if (bufferp file)
+      (if (buffer-live-p file)
+          (with-current-buffer file
+            (list file t (buffer-chars-modified-tick)
+                  (point-min) (point-max) (not (null case-fold-search))))
+        (list file nil))
+    (let* ((expanded (expand-file-name file))
+           (disk (company-reftex--disk-metadata expanded))
+           (buf (find-buffer-visiting expanded)))
+      (list expanded
+            disk
+            buf
+            (when (and buf (buffer-live-p buf))
+              (with-current-buffer buf
+                (list (buffer-chars-modified-tick)
+                      (point-min)
+                      (point-max)
+                      (not (null case-fold-search)))))))))
+
+(defun company-reftex--citation-source ()
+  "Return (BIBTYPE . FILES) for the current buffer's bibliography, or nil."
+  (let ((bibtype (reftex-bib-or-thebib)))
+    (cond
+     ((eq 'thebib bibtype)
+      (cons 'thebib
+            (reftex-uniquify
+             (mapcar #'cdr
+                     (reftex-all-assq
+                      'thebib (symbol-value reftex-docstruct-symbol))))))
+     ((eq 'bib bibtype)
+      (cons 'bib (reftex-get-bibfile-list)))
+     (reftex-default-bibliography
+      (cons 'bib (reftex-default-bibliography))))))
+
+(defun company-reftex--all-entries-regexp (bibtype)
+  "Return a regexp matching every extractable entry for BIBTYPE."
+  (if (eq 'thebib bibtype)
+      ".+"
+    ;; Match the opening entry delimiter inside BibTeX entries rather than
+    ;; `.+', which can extend past the closing delimiter onto trailing
+    ;; whitespace or comments on single-line entries and be discarded by
+    ;; `reftex-extract-bib-entries'.
+    "[{(]"))
+
+(defun company-reftex--blank-prefix-p (prefix)
+  "Return non-nil if PREFIX is empty or contains only whitespace."
+  (string-match-p "\\`[ \t\n\r]*\\'" prefix))
+
+(defun company-reftex--bib-body-start (bibtype raw)
+  "Return index in RAW right after the BibTeX opening delimiter, or 0."
+  (if (and (eq 'bib bibtype)
+           (string-match "\\`[\n\r \t]*@[^ \t\n\r{(]+[ \t\n\r]*[{(]" raw))
+      (match-end 0)
+    0))
+
+(defun company-reftex--extract-citation-entries (bibtype files regexp)
+  "Extract raw RefTeX citation entries from FILES of BIBTYPE matching REGEXP.
+For BibTeX files, record each entry's source buffer `case-fold-search'
+under the \"&company-reftex-case-fold\" key before RefTeX can kill
+temporary buffers."
+  ;; Reftex will ask for a regexp by using `completing-read'.
+  ;; Override this programmatically with REGEXP.
+  (if (eq 'thebib bibtype)
+      (cl-letf (((symbol-function 'reftex--query-search-regexps)
+                 (lambda (_) (list regexp))))
+        (reftex-extract-bib-entries-from-thebibliography files))
+    (let ((orig-parse (symbol-function 'reftex-parse-bibtex-entry)))
+      (cl-letf (((symbol-function 'reftex--query-search-regexps)
+                 (lambda (_) (list regexp)))
+                ((symbol-function 'reftex-parse-bibtex-entry)
+                 (lambda (&rest args)
+                   (let ((res (apply orig-parse args)))
+                     (push (cons "&company-reftex-case-fold"
+                                 (not (null case-fold-search)))
+                           res)
+                     res))))
+        (reftex-extract-bib-entries files)))))
+
+(defun company-reftex--format-citation-candidate (entry)
+  "Format a single RefTeX bibliography ENTRY as an annotated candidate."
+  (let ((key (substring-no-properties (car entry))))
+    (company-reftex-annotate
+     key
+     (when company-reftex-annotate-citations
+       (reftex-format-citation entry company-reftex-annotate-citations)))))
+
+(defun company-reftex--citation-signature (bibtype files)
+  "Return a cache signature for BIBTYPE, FILES, and formatting options."
+  (list bibtype
+        (mapcar #'company-reftex--file-signature files)
+        (not (null (default-value 'case-fold-search)))
+        reftex-keep-temporary-buffers
+        (copy-tree reftex-initialize-temporary-buffers)
+        company-reftex-annotate-citations
+        company-reftex-max-annotation-length
+        reftex-sort-bibtex-matches
+        reftex-comment-citations
+        reftex-cite-comment-format
+        (copy-tree reftex-cite-punctuation)
+        (copy-tree reftex-derive-label-parameters)
+        reftex-use-fonts
+        reftex-bib-author-face
+        reftex-bib-extra-face
+        reftex-bib-title-face
+        reftex-bib-year-face))
+
+(defun company-reftex--files-cacheable-p (files pre-disk post-disk)
+  "Return non-nil when FILES are safe to cache after extraction.
+Rejects caching if disk metadata changed mid-extraction or if any
+visiting buffer is out of sync with disk (for example when the user
+declined RefTeX's prompt to reread an externally modified file)."
+  (and (equal pre-disk post-disk)
+       (cl-every
+        (lambda (f)
+          (if (bufferp f)
+              (buffer-live-p f)
+            (let ((buf (find-buffer-visiting (expand-file-name f))))
+              (or (null buf)
+                  (and (buffer-live-p buf)
+                       (verify-visited-file-modtime buf))))))
+        files)))
+
+(defun company-reftex--citation-cache-put (key sig entries)
+  "Store (SIG ENTRIES) in the citation cache under KEY with bounded eviction."
+  (let (dead-keys)
+    (maphash (lambda (k _v)
+               (when (cl-some (lambda (f) (and (bufferp f) (not (buffer-live-p f))))
+                              (cdr k))
+                 (push k dead-keys)))
+             company-reftex--citation-cache)
+    (dolist (k dead-keys)
+      (remhash k company-reftex--citation-cache)))
+  (when (and (not (gethash key company-reftex--citation-cache))
+             (> company-reftex--citation-cache-max-entries 0))
+    (while (>= (hash-table-count company-reftex--citation-cache)
+               company-reftex--citation-cache-max-entries)
+      (let (oldest-key oldest-seq)
+        (maphash (lambda (k v)
+                   (when (or (null oldest-seq) (< (car v) oldest-seq))
+                     (setq oldest-key k
+                           oldest-seq (car v))))
+                 company-reftex--citation-cache)
+        (if oldest-key
+            (remhash oldest-key company-reftex--citation-cache)
+          (clrhash company-reftex--citation-cache)))))
+  (when (> company-reftex--citation-cache-max-entries 0)
+    (puthash key
+             (list (cl-incf company-reftex--citation-cache-seq) sig entries)
+             company-reftex--citation-cache)))
+
+(defun company-reftex--filter-cached-citations (bibtype entries prefix)
+  "Filter cached citation ENTRIES for BIBTYPE matching PREFIX."
+  (if (company-reftex--blank-prefix-p prefix)
+      (mapcar (lambda (item) (copy-sequence (aref item 0))) entries)
+    (let* ((pfx-len (length prefix))
+           (pfx-ascii (= pfx-len (string-bytes prefix)))
+           (pfx-down (and pfx-ascii (downcase prefix)))
+           (re (regexp-quote prefix))
+           (has-string-search (fboundp 'string-search))
+           (thebib-p (eq 'thebib bibtype))
+           (caller-cfs (not (null case-fold-search))))
+      (cl-loop for item in entries
+               for raw = (aref item 1)
+               for down = (aref item 2)
+               for start = (max 0 (- (aref item 3) pfx-len))
+               for cfs = (if thebib-p caller-cfs (aref item 4))
+               when (cond
+                     ((not cfs)
+                      (if has-string-search
+                          (string-search prefix raw start)
+                        (let ((case-fold-search nil))
+                          (string-match-p re raw start))))
+                     ((and has-string-search pfx-ascii down)
+                      (string-search pfx-down down start))
+                     (t
+                      (let ((case-fold-search t))
+                        (string-match-p re raw start))))
+               collect (copy-sequence (aref item 0))))))
+
 (defun company-reftex-citation-candidates (prefix)
   "Find all citation candidates matching PREFIX."
-  (reftex-access-scan-info)
-  ;; Reftex will ask for a regexp by using `completing-read'
-  ;; Override this programatically with a regexp from the prefix
-  (cl-letf (((symbol-function 'reftex--query-search-regexps)
-             (lambda (_) (if (string= prefix "")
-                             (list ".+")
-                           (list (regexp-quote prefix))))))
-    (let* ((bibtype (reftex-bib-or-thebib))
-           (candidates
-            (cond
-             ((eq 'thebib bibtype)
-              (reftex-extract-bib-entries-from-thebibliography
-               (reftex-uniquify
-                (mapcar 'cdr
-                        (reftex-all-assq
-                         'thebib (symbol-value reftex-docstruct-symbol))))))
-             ((eq 'bib bibtype)
-              (reftex-extract-bib-entries (reftex-get-bibfile-list)))
-             (reftex-default-bibliography
-              (reftex-extract-bib-entries (reftex-default-bibliography))))))
-      (cl-loop
-       for entry in candidates
-       collect
-       (let ((key (substring-no-properties (car entry))))
-         (company-reftex-annotate
-          key
-          (when company-reftex-annotate-citations
-            (reftex-format-citation entry company-reftex-annotate-citations))))))))
+  (when (buffer-file-name)
+    (reftex-access-scan-info)
+    (let ((source (company-reftex--citation-source)))
+      (when source
+        (let* ((bibtype (car source))
+               (raw-files (cdr source))
+               (files (if (listp raw-files) raw-files (list raw-files))))
+          (if (not company-reftex-cache-citations)
+              (let* ((re (if (company-reftex--blank-prefix-p prefix)
+                             (company-reftex--all-entries-regexp bibtype)
+                           (regexp-quote prefix)))
+                     (candidates (company-reftex--extract-citation-entries
+                                  bibtype files re)))
+                (mapcar #'company-reftex--format-citation-candidate candidates))
+            (let* ((cache-key (cons bibtype
+                                    (mapcar (lambda (f)
+                                              (if (bufferp f) f (expand-file-name f)))
+                                            files)))
+                   (sig (company-reftex--citation-signature bibtype files))
+                   (cached (gethash cache-key company-reftex--citation-cache))
+                   (entries
+                    (if (and cached (equal (nth 1 cached) sig))
+                        (progn
+                          (setcar cached (cl-incf company-reftex--citation-cache-seq))
+                          (nth 2 cached))
+                      (let* ((pre-disk (mapcar #'company-reftex--disk-metadata files))
+                             (raw-entries (company-reftex--extract-citation-entries
+                                           bibtype files
+                                           (company-reftex--all-entries-regexp bibtype)))
+                             (formatted
+                              (cl-loop for entry in raw-entries
+                                       for raw = (or (cdr (assoc "&entry" entry)) "")
+                                       for ascii-p = (= (length raw) (string-bytes raw))
+                                       for cfs-cell = (assoc "&company-reftex-case-fold" entry)
+                                       collect
+                                       (vector
+                                        (company-reftex--format-citation-candidate entry)
+                                        raw
+                                        (and ascii-p (downcase raw))
+                                        (company-reftex--bib-body-start bibtype raw)
+                                        (if cfs-cell
+                                            (cdr cfs-cell)
+                                          (not (null (default-value 'case-fold-search)))))))
+                             (post-disk (mapcar #'company-reftex--disk-metadata files)))
+                        (when (company-reftex--files-cacheable-p files pre-disk post-disk)
+                          ;; Compute signature after extraction in case RefTeX
+                          ;; opened and kept a temporary buffer for the file.
+                          (company-reftex--citation-cache-put
+                           cache-key
+                           (company-reftex--citation-signature bibtype files)
+                           formatted))
+                        formatted))))
+              (company-reftex--filter-cached-citations bibtype entries prefix))))))))
 
 ;;;###autoload
 (defun company-reftex-citations (command &optional arg &rest _)
