@@ -22,6 +22,12 @@ the completions are annotated with their contents, to help find the right one. T
 by customizing `company-reftex-annotate-labels`. The maximal annotation length can be modified with
 `company-reftex-max-annotation-length`.
 
+By default (`company-reftex-labels-rescan` set to `nil`), RefTeX scans the document once on first
+use and reuses the cached scan information on subsequent completions (matching `reftex-reference`).
+Use `reftex-parse-one` or `reftex-parse-all` (or call them from `after-save-hook`) to pick up
+manually inserted `\label{}` commands, or customize `company-reftex-labels-rescan` to `'one`,
+`'all`, or a custom rescan function.
+
 ![Screenshot](labels.png "Completion of labels")
 
 ## `company-reftex-citations`
@@ -37,9 +43,18 @@ Note that RefTeX searches for bibliography entries in names, titles, journals an
 places. This backend leverages this feature. In effect, the matching becomes very, very fuzzy
 indeed.
 
+Extracted citation candidates are cached by default (`company-reftex-cache-citations`, invalidated
+automatically when bibliography files or formatting settings change). Set
+`company-reftex-cache-citations` to `nil` to disable caching, or call
+`company-reftex-clear-citation-cache` to clear the cache manually.
+
 ![Screenshot](citations.png "Completion of labels")
 
 ## Tips
 
 When working with multi-file documents, ensure that the variable `TeX-master` is appropriately set
 in all files, so that RefTeX can find citations across documents.
+
+Prefix detection bounds backward searching with `company-reftex-max-lookback` (default `500`
+characters before point, supporting multi-line commands in O(1) time; set to `line` for the current
+line only or `nil` for an unbounded search).
