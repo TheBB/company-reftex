@@ -43,3 +43,7 @@ indeed.
 
 When working with multi-file documents, ensure that the variable `TeX-master` is appropriately set
 in all files, so that RefTeX can find citations across documents.
+
+Prefix detection bounds backward searching with `company-reftex-max-lookback` (default `500`
+characters before point, supporting multi-line commands in O(1) time; set to `line` for the current
+line only or `nil` for an unbounded search).

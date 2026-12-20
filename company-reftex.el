@@ -71,6 +71,18 @@ See `reftex-format-citation'."
   :type '(choice (const :tag "Off" nil) integer)
   :group 'company-reftex)
 
+(defcustom company-reftex-max-lookback 500
+  "Maximum number of characters before point to search for a prefix.
+When a nonnegative integer, limit backward prefix matching to that
+many characters before point, keeping matching O(1) while still
+supporting multi-line commands such as `\\cite[...]{key1,\\n key2}'.
+When `line', limit matching to `line-beginning-position'.
+When nil, search back to `point-min' (unbounded)."
+  :type '(choice (integer :tag "Characters before point")
+                 (const :tag "Current line only" line)
+                 (const :tag "Unbounded" nil))
+  :group 'company-reftex)
+
 (defcustom company-reftex-labels-regexp
   (rx "\\"
       ;; List taken from `reftex-ref-style-alist'
@@ -157,8 +169,15 @@ Group number 1 should be the prefix itself."
   "Return the prefix for matching given REGEXP."
   (and (derived-mode-p 'latex-mode)
        reftex-mode
-       (when (looking-back regexp nil)
-         (match-string-no-properties 1))))
+       (let ((limit (cond
+                     ((integerp company-reftex-max-lookback)
+                      (max (point-min)
+                           (- (point) (max 0 company-reftex-max-lookback))))
+                     ((eq company-reftex-max-lookback 'line)
+                      (line-beginning-position))
+                     (t nil))))
+         (when (looking-back regexp limit)
+           (match-string-no-properties 1)))))
 
 (defun company-reftex-annotate (key annotation)
   "Annotate KEY with ANNOTATION if the latter is not nil.
